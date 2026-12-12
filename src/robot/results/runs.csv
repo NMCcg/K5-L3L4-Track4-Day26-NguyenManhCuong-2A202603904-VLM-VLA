@@ -1,0 +1,9 @@
+time,command,commit,solution_sha,outcome
+2026-12-12T23:05:48+07:00,predict A,3e60745,0382cf5db472,129 ký tự
+2026-12-12T23:06:05+07:00,predict B,3e60745,0382cf5db472,130 ký tự
+2026-12-12T23:06:30+07:00,predict C,3e60745,0382cf5db472,145 ký tự
+2026-12-12T23:06:54+07:00,predict E,3e60745,0382cf5db472,150 ký tự
+2026-12-12T23:07:21+07:00,tau,3e60745,0382cf5db472,"lần 1, chọn tau inf, eval 5/5, 1 s"
+2026-12-12T23:07:21+07:00,margin,3e60745,0382cf5db472,"lần 1, chọn margin 0.0, eval 5/5, 0 s"
+2026-12-12T23:09:10+07:00,arm,3e60745,0382cf5db472,"lần 1, chọn body_guard_tau, eval 5/5, 108 s"
+2026-12-12T23:09:11+07:00,handback,3e60745,0382cf5db472,"lần 1, 15/15 eval tới đích, 1 s"

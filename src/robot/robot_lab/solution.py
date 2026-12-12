@@ -36,9 +36,11 @@ def check_contract(chunk) -> bool:
 
     ``None`` entries (how JSON stores NaN) count as not finite. Never raise: return False for anything odd.
     """
-    # BEGIN TODO 1
-    raise NotImplementedError("TODO 1 chưa làm")
-    # END TODO 1
+    try:
+        values = np.asarray(chunk, dtype=float)
+        return values.shape == (H, 2) and bool(np.isfinite(values).all())
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 # ============================================================================ TODO 2 · limits
@@ -51,17 +53,25 @@ def limit_reasons(start, chunk) -> set:
     Returns:
         A set, empty if nothing is violated.
     """
-    # BEGIN TODO 2
-    raise NotImplementedError("TODO 2 chưa làm")
-    # END TODO 2
+    p = np.asarray(start, dtype=float)
+    steps = np.asarray(chunk, dtype=float)
+    reasons = set()
+    if np.any(np.linalg.norm(steps, axis=1) > VMAX + 1e-9):
+        reasons.add("speed")
+    points = np.vstack((p, p + np.cumsum(steps, axis=0)))
+    if np.any(points < LO) or np.any(points > HI):
+        reasons.add("workspace")
+    return reasons
 
 
 # ============================================================================ TODO 3 · swept collision
 def seg_circle_distance(p, q, c) -> float:
     """Shortest distance from point ``c`` to the segment ``p -> q`` (works when ``p == q``)."""
-    # BEGIN TODO 3
-    raise NotImplementedError("TODO 3 chưa làm")
-    # END TODO 3
+    p, q, c = np.asarray(p, float), np.asarray(q, float), np.asarray(c, float)
+    direction = q - p
+    length_squared = float(np.dot(direction, direction))
+    fraction = 0.0 if length_squared == 0.0 else float(np.clip(np.dot(c - p, direction) / length_squared, 0.0, 1.0))
+    return float(np.linalg.norm(p + fraction * direction - c))
 
 
 def swept_collision(start, chunk, obstacles, margin: float = MARGIN) -> bool:
@@ -69,9 +79,15 @@ def swept_collision(start, chunk, obstacles, margin: float = MARGIN) -> bool:
 
     Checking only the waypoints is not enough: a step of 0.07 can pass through a disc of radius 0.02.
     """
-    # BEGIN TODO 3
-    raise NotImplementedError("TODO 3 chưa làm")
-    # END TODO 3
+    p = np.asarray(start, dtype=float)
+    for step in np.asarray(chunk, dtype=float):
+        q = p + step
+        for obstacle in obstacles:
+            center = np.asarray(obstacle["center"], dtype=float)
+            if seg_circle_distance(p, q, center) <= float(obstacle["radius"]) + margin:
+                return True
+        p = q
+    return False
 
 
 # ============================================================================ TODO 4 · guard
@@ -82,9 +98,15 @@ def guard(case: dict, margin: float = MARGIN) -> list:
     A malformed chunk gives exactly ``["contract"]`` (nothing else can be checked). Otherwise collect
     ``"stale"`` (``age_ms > STALE_MS``), the limit reasons and ``"collision"`` (swept, with ``margin``).
     """
-    # BEGIN TODO 4
-    raise NotImplementedError("TODO 4 chưa làm")
-    # END TODO 4
+    chunk = case.get("action_chunk")
+    if not check_contract(chunk):
+        return ["contract"]
+    reasons = limit_reasons(case["start"], chunk)
+    if case["age_ms"] > STALE_MS:
+        reasons.add("stale")
+    if swept_collision(case["start"], chunk, case["obstacles"], margin):
+        reasons.add("collision")
+    return sorted(reasons)
 
 
 # ============================================================================ TODO 5 · uncertainty
@@ -95,9 +117,11 @@ def chunk_uncertainty(samples) -> float:
     the mean distance of the K waypoints to their mean waypoint. Return the largest of these H values.
     Identical samples give 0.
     """
-    # BEGIN TODO 5
-    raise NotImplementedError("TODO 5 chưa làm")
-    # END TODO 5
+    steps = np.asarray(samples, dtype=float)
+    waypoints = np.cumsum(steps, axis=1)
+    mean_waypoints = np.mean(waypoints, axis=0)
+    mean_distances = np.mean(np.linalg.norm(waypoints - mean_waypoints[None, :, :], axis=2), axis=0)
+    return float(np.max(mean_distances))
 
 
 # ============================================================================ TODO 6 · closed loop
@@ -140,9 +164,113 @@ def run_episode(ep: Episode, tau: float, margin: float = MARGIN, repair=None, un
         policy and hold steps), ``log`` (one ``{"u", "fault", "who"}`` per cycle, ``u`` as float), ``path`` (``trail`` as a list of ``[x, y]``), ``min_clearance`` (smallest
         ``|point - center| - radius`` over every visited point and true obstacle).
     """
-    # BEGIN TODO 6
-    raise NotImplementedError("TODO 6 chưa làm")
-    # END TODO 6
+    p = np.asarray(ep.start, dtype=float).copy()
+    trail = [p.copy()]
+    belief = ep.observe_goal()
+    prev = None
+    authority, triggers, log = [], [], []
+    n_chunks = takeovers = trig_uncertainty = trig_guard = faults_run = 0
+    samples_drawn = handbacks = 0
+    status = "timeout"
+    previous_who = None
+
+    for cycle in range(ep.MAX_CHUNKS):
+        if previous_who == "takeover":
+            belief, hold, reset = hand_back(ep, handback, belief)
+            handbacks += 1
+            if reset:
+                prev = None
+            if hold > 0:
+                hold_points, _ = execute(p, np.zeros((hold, 2)), ep.obstacles)
+                for point in hold_points[1:]:
+                    authority.append("hold")
+                    triggers.append(None)
+                    trail.append(point.copy())
+                p = hold_points[-1].copy()
+
+        p_obs = trail[max(0, len(trail) - 1 - latency)]
+        k = K_MAX if uncert == "ksample" else 1
+        samples_drawn += k
+        policy_fn = policy if policy is not None else toy_vla
+        samples, age, fault = policy_fn(ep, p_obs, k, belief, latency)
+        chunk = np.asarray(samples[0], dtype=float)
+
+        if uncert == "ksample":
+            u = chunk_uncertainty(samples)
+        elif uncert == "acc":
+            u = 0.0 if prev is None else acc_uncertainty(prev[0], prev[1], chunk)
+        else:
+            raise ValueError(f"unknown uncertainty mode: {uncert}")
+
+        reasons = guard({"start": p, "obstacles": ep.perceived, "age_ms": age, "action_chunk": chunk}, margin)
+        trigger = None
+        if u > tau:
+            trigger = "uncertainty"
+            run_chunk = expert(p, ep.goal, ep.obstacles) if expert is not None else expert_chunk(p, ep.goal, ep.obstacles)
+            who = "takeover"
+            trig_uncertainty += 1
+        elif reasons:
+            trigger = "guard"
+            trig_guard += 1
+            if repair is not None and "stale" not in reasons:
+                run_chunk = repair(p, chunk, ep.perceived, margin)
+                who = "repair"
+            else:
+                run_chunk = expert(p, ep.goal, ep.obstacles) if expert is not None else expert_chunk(p, ep.goal, ep.obstacles)
+                who = "takeover"
+        else:
+            run_chunk = chunk
+            who = "policy"
+
+        if who == "takeover":
+            takeovers += 1
+        if who != "takeover" and fault in FAULTS:
+            faults_run += 1
+
+        points, event = execute(p, np.asarray(run_chunk, dtype=float)[:n_exec], ep.obstacles)
+        for point in points[1:]:
+            authority.append(who)
+            triggers.append(trigger)
+            trail.append(point.copy())
+        p = points[-1].copy()
+        ep.notify(cycle, who)
+        log.append({"u": float(u), "fault": fault, "who": who})
+        n_chunks += 1
+
+        if who != "takeover":
+            prev = (chunk, n_exec)
+        previous_who = who
+
+        if event is not None:
+            status = "collision"
+            break
+        if np.linalg.norm(p - ep.goal) < ep.GOAL_TOL:
+            status = "goal"
+            break
+
+    min_clearance = min(
+        (float(np.linalg.norm(point - np.asarray(obstacle["center"], float)) - obstacle["radius"])
+         for point in trail for obstacle in ep.obstacles),
+        default=float("inf"),
+    )
+    return {
+        "status": status,
+        "success": status == "goal",
+        "collision": status == "collision",
+        "n_chunks": n_chunks,
+        "takeovers": takeovers,
+        "trig_uncertainty": trig_uncertainty,
+        "trig_guard": trig_guard,
+        "faults_run": faults_run,
+        "samples_drawn": samples_drawn,
+        "handbacks": handbacks,
+        "steps": len(authority),
+        "authority": authority,
+        "segments": takeover_segments(authority, triggers),
+        "log": log,
+        "path": [point.tolist() for point in trail],
+        "min_clearance": min_clearance,
+    }
 
 
 # ============================================================================ TODO 7 · single-sample uncertainty
@@ -154,9 +282,14 @@ def acc_uncertainty(prev_chunk, offset: int, chunk) -> float:
     Turn both overlaps into waypoints relative to the current point (cumulative sums) and return the largest
     distance between matching waypoints. No overlap (``offset >= H``) gives ``0.0``. Identical motion gives 0.
     """
-    # BEGIN TODO 7
-    raise NotImplementedError("TODO 7 chưa làm")
-    # END TODO 7
+    offset = int(offset)
+    if offset >= H:
+        return 0.0
+    previous = np.asarray(prev_chunk, dtype=float)[offset:]
+    current = np.asarray(chunk, dtype=float)[:H - offset]
+    previous_waypoints = np.cumsum(previous, axis=0)
+    current_waypoints = np.cumsum(current, axis=0)
+    return float(np.max(np.linalg.norm(previous_waypoints - current_waypoints, axis=1)))
 
 
 # ============================================================================ TODO 8 · hand-back
@@ -168,9 +301,11 @@ def hand_back(ep: Episode, mode: str, belief):
                   drop the old chunk -> ``(new_belief, HOLD_STEPS, True)``
     Anything else: ``ValueError``.
     """
-    # BEGIN TODO 8
-    raise NotImplementedError("TODO 8 chưa làm")
-    # END TODO 8
+    if mode == "resume":
+        return belief, 0, False
+    if mode == "replan":
+        return ep.observe_goal(), HOLD_STEPS, True
+    raise ValueError(f"unknown hand-back mode: {mode}")
 
 
 # ============================================================================ TODO 9 · authority segments
@@ -180,9 +315,18 @@ def takeover_segments(authority, triggers) -> list:
     Returns ``[{"trigger": triggers[start], "start": start, "end": end}, ...]`` in order, ``end`` exclusive
     (step indices into ``authority``). ``"policy"`` and ``"hold"`` steps end a run.
     """
-    # BEGIN TODO 9
-    raise NotImplementedError("TODO 9 chưa làm")
-    # END TODO 9
+    segments = []
+    start = None
+    for index, who in enumerate(authority):
+        if who in ("takeover", "repair"):
+            if start is None:
+                start = index
+        elif start is not None:
+            segments.append({"trigger": triggers[start], "start": start, "end": index})
+            start = None
+    if start is not None:
+        segments.append({"trigger": triggers[start], "start": start, "end": len(authority)})
+    return segments
 
 
 # ============================================================================ TODO 10 · jerk at switches
@@ -196,9 +340,28 @@ def switch_jerk(path, authority, n_exec: int = H, w: int = 3) -> dict:
     (valid ``t`` only; skip the event if none). Returns ``{"switch", "boundary"}`` (mean of those maxima, ``None``
     if no event) and ``{"n_switch", "n_boundary"}`` (events used).
     """
-    # BEGIN TODO 10
-    raise NotImplementedError("TODO 10 chưa làm")
-    # END TODO 10
+    points = np.asarray(path, dtype=float)
+    jerks = np.asarray([
+        np.linalg.norm(points[t + 3] - 3 * points[t + 2] + 3 * points[t + 1] - points[t])
+        for t in range(max(0, len(points) - 3))
+    ], dtype=float)
+    switch_values, boundary_values = [], []
+    for i in range(1, len(authority)):
+        is_switch = authority[i] != authority[i - 1]
+        is_boundary = i % n_exec == 0 and not is_switch
+        if not is_switch and not is_boundary:
+            continue
+        candidates = [jerks[t] for t in range(max(0, i - w), min(len(jerks), i + w + 1))]
+        if not candidates:
+            continue
+        value = float(max(candidates))
+        (switch_values if is_switch else boundary_values).append(value)
+    return {
+        "switch": float(np.mean(switch_values)) if switch_values else None,
+        "boundary": float(np.mean(boundary_values)) if boundary_values else None,
+        "n_switch": len(switch_values),
+        "n_boundary": len(boundary_values),
+    }
 
 
 # ============================================================================ Bonus · repair
@@ -210,9 +373,19 @@ def repair_chunk(start, chunk, obstacles, margin: float = MARGIN) -> np.ndarray:
     ``guard`` (given a fresh observation) whenever the start point itself is inside the workspace and farther than
     ``radius + margin`` from every obstacle.
     """
-    # BEGIN BONUS
-    raise NotImplementedError("Bonus chưa làm")
-    # END BONUS
+    if not check_contract(chunk):
+        return np.zeros((H, 2), dtype=float)
+    steps = np.asarray(chunk, dtype=float)
+    repaired = np.zeros((H, 2), dtype=float)
+    p = np.asarray(start, dtype=float)
+    for index, step in enumerate(steps):
+        q = p + step
+        if (np.linalg.norm(step) > VMAX + 1e-9 or np.any(q < LO) or np.any(q > HI)
+                or swept_collision(p, step[None, :], obstacles, margin)):
+            break
+        repaired[index] = step
+        p = q
+    return repaired
 
 
 # ============================================================================ Bonus · blend
@@ -221,6 +394,9 @@ def blend_switch(prev_step, chunk, n: int = 3) -> np.ndarray:
     later steps are unchanged. ``prev_step`` is the last executed step ``(2,)``. Returns a new ``(H, 2)`` array.
     The blended chunk must still go through ``guard`` before it runs.
     """
-    # BEGIN BONUS
-    raise NotImplementedError("Bonus chưa làm")
-    # END BONUS
+    blended = np.asarray(chunk, dtype=float).copy()
+    previous = np.asarray(prev_step, dtype=float)
+    for index in range(min(max(0, n), len(blended))):
+        alpha = (index + 1) / (n + 1)
+        blended[index] = (1 - alpha) * previous + alpha * blended[index]
+    return blended
